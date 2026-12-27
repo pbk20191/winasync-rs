@@ -285,6 +285,13 @@ rio = [
     "windows/Win32_System_SystemInformation",
 ]
 
+# Fork-join on the process default thread pool (prototype): work-stealing
+# deques whose thieves are pool callbacks. Standalone.
+fj = [
+    "windows/Win32_Foundation",
+    "windows/Win32_System_Threading",
+]
+
 # tp's optional futures-io interop (AsyncRead/AsyncWrite <-> futures_io).
 futures-io = ["tp", "dep:futures-io"]
 

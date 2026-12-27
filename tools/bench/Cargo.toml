@@ -11,7 +11,9 @@ description = "winasync against tokio and compio on the same workloads: TCP echo
 [workspace]
 
 [dependencies]
-winasync = { path = "../..", default-features = false, features = ["tp", "ioring", "rio"] }
+winasync = { path = "../..", default-features = false, features = ["tp", "ioring", "rio", "fj"] }
+# `fj` (bin `fj`) is measured against rayon on the same fork-join workloads.
+rayon = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "io-util"] }
 compio = { version = "0.19", features = ["runtime", "io", "net", "fs", "macros"] }
 

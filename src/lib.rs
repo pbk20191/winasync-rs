@@ -10,6 +10,7 @@
 //! | `http` | an HTTP server on http.sys, its requests and responses overlapped on the default pool, a `tp` runtime's, or a caller's completion port |
 //! | `iocp` | completion ports for a caller's own loop, and waits on any object that complete into them |
 //! | `ioring` | I/O rings: batched file reads, writes and flushes through a submission and a completion queue |
+//! | `fj` | fork-join on a thread pool: work-stealing deques whose thieves are pool callbacks (prototype) |
 //!
 //! They share [`common`]: the overlapped core, Winsock plumbing, `SOCKADDR`
 //! conversions, AF_HYPERV addressing, owned IO buffers, and the thread-pool
@@ -31,6 +32,8 @@ pub mod common;
 pub mod comio;
 #[cfg(feature = "dq")]
 pub mod dq;
+#[cfg(feature = "fj")]
+pub mod fj;
 #[cfg(feature = "http")]
 pub mod http;
 #[cfg(feature = "iocp")]

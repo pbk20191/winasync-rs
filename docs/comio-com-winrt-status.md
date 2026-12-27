@@ -1885,3 +1885,22 @@ cargo clippy --all-targets --all-features
 ```
 
 `DllRegisterServer`가 쓰는 것은 이제 CLSID 키뿐이다 — ProgID도, `.tlb`도, `Interface\{…}` 프록시 등록도 없다.
+
+## fork-join 프로토타입: 도둑이 풀 콜백인 work-stealing (2026-12-28)
+
+`fj` 피처(기본 꺼짐). rayon류의 `join`을 전용 워커 스레드 없이 Win32 스레드 풀 위에 올린 실험이다.
+
+- `Pool`이 덱들과 `TP_WORK` 하나를 소유한다. 전역도 스레드 로컬도 없다. `Pool::new()`는 프로세스 기본 풀, `Pool::on(PoolRef)`는 `tp::Runtime`의 풀.
+- `pool.scope(|ctx| ..)`가 호출 스레드에 `Ctx`를 주고, `ctx.join(a, b)`는 `b`를 자기 덱(고정 256칸 Chase-Lev)에 넣고 `a`를 돈 뒤 `b`가 남아 있으면 직접 실행한다. 클로저는 모두 실행하는 쪽의 `&Ctx`를 받는다.
+- 넣을 때 도둑 수가 프로세서 수보다 적으면 `SubmitThreadpoolWork`를 한 번 더 한다(티켓). 콜백은 훔칠 게 없을 때까지 훔치고 스레드를 풀에 돌려준다. 스레드 수와 재우기는 풀이 정한다.
+- `b`를 도둑맞은 호출자는 다른 일을 훔치다가 `WaitOnAddress`로 잔다. 깨우는 쪽은 래치 주소만 넘기므로 프레임이 사라진 뒤여도 안전하다.
+
+측정 (`tools/bench`, `cargo run --release --bin fj`, 24 프로세서):
+
+| 작업 | 순차 | rayon | fj |
+|---|---|---|---|
+| `fib(38)`, 컷오프 없음 | 122 ms | 50 ms | 49 ms |
+| 1600만 원소 해시 합, 4096 단위 | 11.7 ms | 1.85 ms | 1.8 ms |
+| 유휴에서 26만 원소 합, 200us 간격 (평균) | 183 us | 125 us | 55 us |
+
+남은 것: `join`뿐인 API(`spawn`, 반복자 없음), 덱 순서의 스트레스/loom 검증, `CallbackMayRunLong`·우선순위·NUMA 미사용, 큰 작업에서의 확장성 미측정.
