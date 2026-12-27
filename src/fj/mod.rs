@@ -3,7 +3,9 @@
 //! measured, and the API is one function.
 //!
 //! [`Ctx::join`] runs two closures, possibly in parallel, and returns both
-//! results. The shape is the usual one (Cilk, TBB, rayon):
+//! results; [`Ctx::scope`] spawns any number of jobs and waits for them
+//! all; [`Ctx::map_reduce`] and the `for_each` family split a range over
+//! `join`. The shape is the usual one (Cilk, TBB, rayon):
 //!
 //! - whoever is running fork-join code holds a [`Ctx`], and with it a
 //!   deque: [`Pool::scope`] gives one to an outside thread for the length
@@ -23,6 +25,10 @@
 //! and retires them, and sees a blocked joiner as a blocked callback; an
 //! idle fork-join costs no threads at all.
 //!
+//! Where the machine has more than one NUMA node, a thief looks at the
+//! deques of contexts on its own node first: a job stolen there was made
+//! next to the memory it is likely to touch.
+//!
 //! The deques are fixed-size (Chase-Lev without the growth): a `join` that
 //! finds its deque full runs both closures inline, which is what a
 //! recursion that deep wants anyway.
@@ -32,10 +38,27 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, AtomicUsize, Ordering::*};
 use crate::common::pool::PoolRef;
 use crate::common::tpctx::CtxHeader;
+use core::marker::PhantomData;
+use core::ops::Range;
+use std::sync::Mutex;
 use windows::Win32::System::Threading::{
-    CloseThreadpoolWork, CreateThreadpoolWork, SubmitThreadpoolWork, WaitForThreadpoolWorkCallbacks,
-    WaitOnAddress, WakeByAddressAll, PTP_CALLBACK_INSTANCE, PTP_WORK,
+    CallbackMayRunLong, CloseThreadpoolWork, CreateThreadpoolWork, GetActiveProcessorCount,
+    GetCurrentProcessorNumberEx, GetNumaHighestNodeNumber, GetNumaProcessorNodeEx, SubmitThreadpoolWork,
+    WaitForThreadpoolWorkCallbacks, WaitOnAddress, WakeByAddressAll, ALL_PROCESSOR_GROUPS,
+    PTP_CALLBACK_INSTANCE, PTP_WORK,
 };
+
+/// On a cache line of its own: what one party writes all the time must not
+/// share a line with what another reads all the time.
+#[repr(align(64))]
+struct Padded<T>(T);
+
+impl<T> core::ops::Deref for Padded<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
 
 #[cfg(test)]
 mod tests;
@@ -128,20 +151,25 @@ const MASK: isize = CAPACITY as isize - 1;
 /// thieves steal at the top; orderings after Lê, Pop, Cohen and Zappa
 /// Nardelli (2013), with the fences written as `SeqCst` stores.
 struct Deque {
-    top: AtomicIsize,
-    bottom: AtomicIsize,
+    /// Written by thieves; apart from `bottom`, which the owner writes on
+    /// every push and take.
+    top: Padded<AtomicIsize>,
+    bottom: Padded<AtomicIsize>,
     /// Whether a context has this deque as its own; a finished context's
     /// deque is handed to the next one.
     owned: AtomicBool,
+    /// The NUMA node its context started on.
+    node: AtomicU32,
     cells: [[AtomicUsize; 2]; CAPACITY],
 }
 
 impl Deque {
     fn new() -> Deque {
         Deque {
-            top: AtomicIsize::new(0),
-            bottom: AtomicIsize::new(0),
+            top: Padded(AtomicIsize::new(0)),
+            bottom: Padded(AtomicIsize::new(0)),
             owned: AtomicBool::new(true),
+            node: AtomicU32::new(0),
             cells: [const { [AtomicUsize::new(0), AtomicUsize::new(0)] }; CAPACITY],
         }
     }
@@ -232,8 +260,12 @@ struct Registry {
     deques: [AtomicPtr<Deque>; MAX_DEQUES],
     count: AtomicUsize,
     /// Tickets outstanding: callbacks submitted and not yet returned.
-    tickets: AtomicUsize,
+    /// Every push reads it and every thief writes it, so it has its line.
+    tickets: Padded<AtomicUsize>,
+    /// Processors in every group: `available_parallelism` stops at one.
     max_tickets: usize,
+    /// More than one NUMA node, so stealing prefers the thief's own.
+    numa: bool,
     /// Written once, before the first submission.
     work: PTP_WORK,
     /// Keeps the callback environment the work object was made in.
@@ -289,8 +321,12 @@ impl Pool {
             header: unsafe { CtxHeader::new(release) },
             deques: [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_DEQUES],
             count: AtomicUsize::new(0),
-            tickets: AtomicUsize::new(0),
-            max_tickets: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            tickets: Padded(AtomicUsize::new(0)),
+            max_tickets: (unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) } as usize).max(1),
+            numa: {
+                let mut highest = 0;
+                unsafe { GetNumaHighestNodeNumber(&mut highest) }.is_ok() && highest > 0
+            },
             work: PTP_WORK::default(),
             _pool: pool,
         }));
@@ -304,7 +340,7 @@ impl Pool {
     /// Runs `f` with a context on the calling thread. The pool's threads
     /// join in as `f` forks; the call returns when `f` does.
     pub fn scope<R>(&self, f: impl FnOnce(&Ctx<'_>) -> R) -> R {
-        f(&Ctx::new(unsafe { &*self.registry }))
+        f(&Ctx::new(unsafe { &*self.registry }, None))
     }
 }
 
@@ -352,17 +388,30 @@ impl Registry {
         }
     }
 
-    /// One job from anyone's deque, scanning from `start`.
-    fn steal(&self, start: usize) -> Option<JobRef> {
+    /// One job from anyone's deque, scanning from `start`; on a machine
+    /// with several NUMA nodes, from the deques on `node` before the rest.
+    fn steal(&self, start: usize, node: u32) -> Option<JobRef> {
         let n = self.count.load(Acquire);
         if n == 0 {
             return None;
         }
         let start = start % n;
+        if self.numa
+            && let Some(job) = self.steal_from(start, n, Some(node))
+        {
+            return Some(job);
+        }
+        self.steal_from(start, n, None)
+    }
+
+    fn steal_from(&self, start: usize, n: usize, node: Option<u32>) -> Option<JobRef> {
         loop {
             let mut contended = false;
             for i in 0..n {
                 let deque = unsafe { &*self.deques[(start + i) % n].load(Acquire) };
+                if node.is_some_and(|node| deque.node.load(Relaxed) != node) {
+                    continue;
+                }
                 match deque.steal() {
                     Ok(Some(job)) => return Some(job),
                     Ok(None) => {}
@@ -404,16 +453,16 @@ impl Registry {
 const THIEF_SPINS: u32 = 64;
 
 /// A ticket's callback: steal until there is nothing, then return.
-unsafe extern "system" fn thief(_: PTP_CALLBACK_INSTANCE, ctx: *mut c_void, _: PTP_WORK) {
+unsafe extern "system" fn thief(instance: PTP_CALLBACK_INSTANCE, ctx: *mut c_void, _: PTP_WORK) {
     // SAFETY: the work object's context, alive until the object is closed
     // and (where the pool finalizes) finalized.
     let registry = unsafe { &*(ctx as *const Registry) };
     // The context every job this callback runs is handed.
-    let ctx = Ctx::new(registry);
+    let ctx = Ctx::new(registry, Some(instance));
     loop {
         let mut idle = 0;
         while idle < THIEF_SPINS {
-            match registry.steal(ctx.next_random()) {
+            match registry.steal(ctx.next_random(), ctx.node) {
                 Some(job) => {
                     unsafe { (job.run)(job.data, &ctx) };
                     idle = 0;
@@ -459,7 +508,12 @@ pub struct Ctx<'p> {
     /// `None` when every deque was taken: joins on this context run inline.
     deque: Option<&'p Deque>,
     rng: core::cell::Cell<usize>,
-    _not_send: core::marker::PhantomData<*const ()>,
+    /// The NUMA node this context started on; 0 on a one-node machine.
+    node: u32,
+    /// A thief's callback instance, until the pool has been told that the
+    /// callback is going to block (`CallbackMayRunLong`, once).
+    instance: core::cell::Cell<Option<PTP_CALLBACK_INSTANCE>>,
+    _not_send: PhantomData<*const ()>,
 }
 
 impl Drop for Ctx<'_> {
@@ -473,14 +527,20 @@ impl Drop for Ctx<'_> {
 }
 
 impl<'p> Ctx<'p> {
-    fn new(registry: &'p Registry) -> Ctx<'p> {
+    fn new(registry: &'p Registry, instance: Option<PTP_CALLBACK_INSTANCE>) -> Ctx<'p> {
         let deque = registry.adopt();
+        let node = if registry.numa { current_node() } else { 0 };
+        if let Some(deque) = deque {
+            deque.node.store(node, Relaxed);
+        }
         Ctx {
             registry,
             deque,
             // Seeded from the deque's address: distinct per context.
             rng: core::cell::Cell::new(deque.map_or(1, |d| d as *const Deque as usize | 1)),
-            _not_send: core::marker::PhantomData,
+            node,
+            instance: core::cell::Cell::new(instance),
+            _not_send: PhantomData,
         }
     }
 
@@ -526,12 +586,7 @@ impl<'p> Ctx<'p> {
         // Whatever `a` pushed it also took back, so the bottom of the
         // deque is `job` -- or `job` was stolen, and so was everything
         // older than it.
-        while !job.latch.is_set() {
-            match deque.take() {
-                Some(found) => unsafe { (found.run)(found.data, self) },
-                None => self.wait_for(&job.latch),
-            }
-        }
+        self.help_until(&job.latch);
 
         let rb = job.result.into_inner().expect("the latch is set after the result");
         match (ra, rb) {
@@ -540,11 +595,23 @@ impl<'p> Ctx<'p> {
         }
     }
 
-    /// A thief has the job: do other work until it is done, then sleep.
+    /// Works until `latch` is set: this context's own deque first, then
+    /// anyone's.
+    fn help_until(&self, latch: &Latch) {
+        while !latch.is_set() {
+            match self.deque.and_then(Deque::take) {
+                Some(found) => unsafe { (found.run)(found.data, self) },
+                None => self.wait_for(latch),
+            }
+        }
+    }
+
+    /// Nothing of this context's own is left: do other work until the
+    /// latch is set, then sleep.
     fn wait_for(&self, latch: &Latch) {
         let mut idle = 0;
         while !latch.is_set() {
-            match self.registry.steal(self.next_random()) {
+            match self.registry.steal(self.next_random(), self.node) {
                 Some(job) => {
                     unsafe { (job.run)(job.data, self) };
                     idle = 0;
@@ -554,6 +621,12 @@ impl<'p> Ctx<'p> {
                     core::hint::spin_loop();
                 }
                 None => {
+                    // About to block a pool thread: say so, once per
+                    // callback, so the pool can put another thread on
+                    // the work this one is leaving undone.
+                    if let Some(instance) = self.instance.take() {
+                        let _ = unsafe { CallbackMayRunLong(instance) };
+                    }
                     latch.sleep();
                     return;
                 }
@@ -562,5 +635,202 @@ impl<'p> Ctx<'p> {
     }
 }
 
+/// The NUMA node of the processor the caller is on right now.
+fn current_node() -> u32 {
+    let mut node = 0u16;
+    unsafe {
+        let processor = GetCurrentProcessorNumberEx();
+        let _ = GetNumaProcessorNodeEx(&processor, &mut node);
+    }
+    node as u32
+}
+
 /// How many empty scans a joiner makes before it sleeps on its latch.
 const JOINER_SPINS: u32 = 64;
+
+// ---------------------------------------------------------------------------
+// scope: any number of jobs
+// ---------------------------------------------------------------------------
+
+struct ScopeState {
+    /// Jobs not finished, plus one for the body.
+    pending: AtomicUsize,
+    /// Set by whoever takes `pending` to zero.
+    latch: Latch,
+    /// The first panic of a spawned job.
+    panic: Mutex<Option<Box<dyn core::any::Any + Send>>>,
+}
+
+impl ScopeState {
+    /// The caller's last touch of the state unless it is the one to set
+    /// the latch, which the scope's owner is still waiting for.
+    fn done_one(&self) {
+        if self.pending.fetch_sub(1, AcqRel) == 1 {
+            self.latch.set();
+        }
+    }
+}
+
+/// Where jobs are spawned: see [`Ctx::scope`]. `'s` is what spawned
+/// closures may borrow; the scope does not return before every one of
+/// them has finished.
+pub struct Scope<'s, 'c> {
+    state: &'c ScopeState,
+    ctx: &'c Ctx<'c>,
+    _invariant: PhantomData<&'s mut &'s ()>,
+}
+
+struct HeapJob<F> {
+    func: F,
+    state: *const ScopeState,
+}
+
+/// # Safety
+/// `this` is a `Box<HeapJob<F>>` leaked by `spawn`, taken off a deque
+/// once; its scope is still waiting.
+unsafe fn run_heap<'s, F>(this: *const (), ctx: &Ctx<'_>)
+where
+    F: for<'c> FnOnce(&Scope<'s, 'c>),
+{
+    let job = unsafe { Box::from_raw(this as *mut HeapJob<F>) };
+    let state = unsafe { &*job.state };
+    let scope = Scope {
+        state,
+        ctx,
+        _invariant: PhantomData,
+    };
+    let func = job.func;
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| func(&scope))) {
+        state.panic.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(panic);
+    }
+    state.done_one();
+}
+
+impl<'s, 'c> Scope<'s, 'c> {
+    /// The context of whoever is running this closure, for `join` and
+    /// the rest inside a spawned job.
+    pub fn ctx(&self) -> &Ctx<'c> {
+        self.ctx
+    }
+
+    /// Queues `f` to run before the scope ends, here or on a pool thread.
+    /// `f` gets the scope again, so it can spawn more.
+    ///
+    /// The job is one allocation. When this context's deque is full, `f`
+    /// runs at once, inline.
+    pub fn spawn<F>(&self, f: F)
+    where
+        F: for<'x> FnOnce(&Scope<'s, 'x>) + Send + 's,
+    {
+        self.state.pending.fetch_add(1, Relaxed);
+        let job = Box::into_raw(Box::new(HeapJob {
+            func: f,
+            state: self.state as *const ScopeState,
+        }));
+        let job = JobRef {
+            data: job as *const (),
+            run: run_heap::<F>,
+        };
+        match self.ctx.deque {
+            Some(deque) if deque.push(job) => self.ctx.registry.offer_ticket(),
+            _ => unsafe { (job.run)(job.data, self.ctx) },
+        }
+    }
+}
+
+impl Ctx<'_> {
+    /// Runs `body` with a [`Scope`] to spawn jobs on, and returns once
+    /// `body` and every job spawned in it -- by `body` or by another job
+    /// -- have finished. Jobs may borrow anything that outlives the call.
+    ///
+    /// A panic in `body` or in a job is resumed here after all of them
+    /// are done; a job's wins over `body`'s.
+    pub fn scope<'s, R>(&self, body: impl for<'c> FnOnce(&Scope<'s, 'c>) -> R) -> R {
+        let state = ScopeState {
+            pending: AtomicUsize::new(1),
+            latch: Latch(AtomicU32::new(PENDING)),
+            panic: Mutex::new(None),
+        };
+        let result = {
+            let scope = Scope {
+                state: &state,
+                ctx: self,
+                _invariant: PhantomData,
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&scope)))
+        };
+        state.done_one();
+        self.help_until(&state.latch);
+        if let Some(panic) = state.panic.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            std::panic::resume_unwind(panic);
+        }
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ranges and slices, split over `join`
+// ---------------------------------------------------------------------------
+
+impl Ctx<'_> {
+    /// A piece small enough to stop splitting: an eighth of an even share,
+    /// so that a processor that finishes early finds something to steal.
+    fn grain(&self, len: usize) -> usize {
+        (len / (self.registry.max_tickets * 8)).max(1)
+    }
+
+    /// Halves `range` down to pieces, runs `map` on each piece -- in
+    /// parallel where processors are free -- and folds the results with
+    /// `reduce`, left before right. `map` gets a whole sub-range, so its
+    /// inner loop is the caller's to write; an empty `range` is one call
+    /// with it.
+    pub fn map_reduce<R, M, D>(&self, range: Range<usize>, map: M, reduce: D) -> R
+    where
+        R: Send,
+        M: Fn(Range<usize>) -> R + Sync,
+        D: Fn(R, R) -> R + Sync,
+    {
+        self.map_reduce_by(range.clone(), self.grain(range.len()), &map, &reduce)
+    }
+
+    /// [`map_reduce`](Self::map_reduce) with the piece size given: no
+    /// piece longer than `grain`.
+    pub fn map_reduce_by<R, M, D>(&self, range: Range<usize>, grain: usize, map: &M, reduce: &D) -> R
+    where
+        R: Send,
+        M: Fn(Range<usize>) -> R + Sync,
+        D: Fn(R, R) -> R + Sync,
+    {
+        if range.len() <= grain.max(1) {
+            return map(range);
+        }
+        let mid = range.start + range.len() / 2;
+        let (left, right) = self.join(
+            |c| c.map_reduce_by(range.start..mid, grain, map, reduce),
+            |c| c.map_reduce_by(mid..range.end, grain, map, reduce),
+        );
+        reduce(left, right)
+    }
+
+    /// Calls `f` with every index in `range`.
+    pub fn for_each_index(&self, range: Range<usize>, f: impl Fn(usize) + Sync) {
+        self.map_reduce(range, |piece| piece.for_each(&f), |(), ()| ());
+    }
+
+    /// Calls `f` with every item.
+    pub fn for_each<T: Sync>(&self, items: &[T], f: impl Fn(&T) + Sync) {
+        self.map_reduce(0..items.len(), |piece| items[piece].iter().for_each(&f), |(), ()| ());
+    }
+
+    /// Calls `f` with every item, mutably.
+    pub fn for_each_mut<T: Send>(&self, items: &mut [T], f: impl Fn(&mut T) + Sync) {
+        fn halve<T: Send, F: Fn(&mut T) + Sync>(ctx: &Ctx<'_>, items: &mut [T], grain: usize, f: &F) {
+            if items.len() <= grain {
+                return items.iter_mut().for_each(f);
+            }
+            let (left, right) = items.split_at_mut(items.len() / 2);
+            ctx.join(|c| halve(c, left, grain, f), |c| halve(c, right, grain, f));
+        }
+        halve(self, items, self.grain(items.len()), &f);
+    }
+}

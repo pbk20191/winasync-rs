@@ -1903,4 +1903,11 @@ cargo clippy --all-targets --all-features
 | 1600만 원소 해시 합, 4096 단위 | 11.7 ms | 1.85 ms | 1.8 ms |
 | 유휴에서 26만 원소 합, 200us 간격 (평균) | 183 us | 125 us | 55 us |
 
-남은 것: `join`뿐인 API(`spawn`, 반복자 없음), 덱 순서의 스트레스/loom 검증, `CallbackMayRunLong`·우선순위·NUMA 미사용, 큰 작업에서의 확장성 미측정.
+같은 날 덧붙인 것 (측정 없이 적용, 위 표는 그 전 수치):
+
+- 캐시 정렬: 덱의 `top`(도둑이 씀)과 `bottom`(주인이 씀), 레지스트리의 `tickets`를 각자 64바이트 라인에 둔다.
+- 블로킹 알림: 도둑 콜백이 래치에서 자기 직전에 `CallbackMayRunLong`을 콜백당 한 번 부른다. `scope`로 들어온 바깥 스레드에는 해당 없음.
+- API: `ctx.scope(|s| s.spawn(..))`(개수 미정 작업, 작업당 할당 1회, 작업 안에서 다시 spawn 가능, 패닉은 전부 끝난 뒤 전파), `map_reduce`(왼쪽 먼저 접음)/`map_reduce_by`(조각 크기 지정), `for_each`/`for_each_mut`/`for_each_index`. 조각 크기 기본값은 프로세서당 8조각.
+- NUMA: 노드가 둘 이상이면 컨텍스트가 시작한 노드를 덱에 적어 두고, 도둑이 자기 노드의 덱부터 훑는다. 티켓 상한은 `GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)`로 모든 프로세서 그룹을 센다. 단일 노드 기계에서만 돌려봤다: 다중 노드 경로는 실행된 적이 없다.
+
+남은 것: 덱 순서의 스트레스/loom 검증, 위 네 가지의 효과 측정, 우선순위, async 진입점, 큰 작업에서의 확장성.

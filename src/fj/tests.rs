@@ -135,3 +135,93 @@ fn on_a_runtime_pool() {
         assert_eq!(pool.scope(|c| fib(c, 16)), 987);
     }
 }
+
+#[test]
+fn scope_waits_for_every_spawn() {
+    let count = AtomicUsize::new(0);
+    Pool::new().scope(|c| {
+        c.scope(|s| {
+            for _ in 0..1000 {
+                s.spawn(|_| {
+                    count.fetch_add(1, SeqCst);
+                });
+            }
+        })
+    });
+    assert_eq!(count.load(SeqCst), 1000);
+}
+
+/// A job spawns into the scope it runs in, and joins with its own context.
+#[test]
+fn spawned_jobs_spawn_and_join() {
+    fn tree<'s>(s: &Scope<'s, '_>, depth: u32, count: &'s AtomicUsize) {
+        count.fetch_add(fib(s.ctx(), 5) as usize, SeqCst);
+        if depth > 0 {
+            s.spawn(move |s| tree(s, depth - 1, count));
+            s.spawn(move |s| tree(s, depth - 1, count));
+        }
+    }
+    let count = AtomicUsize::new(0);
+    Pool::new().scope(|c| c.scope(|s| tree(s, 10, &count)));
+    // 2^11 - 1 nodes, fib(5) = 5 each.
+    assert_eq!(count.load(SeqCst), 2047 * 5);
+}
+
+#[test]
+fn a_panic_in_a_spawn_waits_for_the_rest() {
+    let count = AtomicUsize::new(0);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Pool::new().scope(|c| {
+            c.scope(|s| {
+                s.spawn(|_| panic!("spawned"));
+                for _ in 0..100 {
+                    s.spawn(|_| {
+                        count.fetch_add(1, SeqCst);
+                    });
+                }
+            })
+        })
+    }));
+    assert!(caught.is_err());
+    assert_eq!(count.load(SeqCst), 100);
+}
+
+#[test]
+fn map_reduce_keeps_order() {
+    // Concatenation is not commutative: left before right, or this fails.
+    let got = Pool::new().scope(|c| {
+        c.map_reduce(
+            0..10_000,
+            |piece| piece.collect::<Vec<usize>>(),
+            |mut a, b| {
+                a.extend(b);
+                a
+            },
+        )
+    });
+    assert_eq!(got, (0..10_000).collect::<Vec<_>>());
+    let empty = Pool::new().scope(|c| c.map_reduce(0..0, |piece| piece.len(), |a, b| a + b));
+    assert_eq!(empty, 0);
+}
+
+#[test]
+fn for_each_reaches_every_item_once() {
+    let pool = Pool::new();
+    let mut xs: Vec<u64> = (0..100_000).collect();
+    pool.scope(|c| c.for_each_mut(&mut xs, |x| *x *= 2));
+    assert!(xs.iter().enumerate().all(|(i, &x)| x == i as u64 * 2));
+    let total = AtomicUsize::new(0);
+    pool.scope(|c| {
+        c.for_each(&xs, |&x| {
+            total.fetch_add(x as usize, Relaxed);
+        })
+    });
+    assert_eq!(total.load(SeqCst), 99_999 * 100_000);
+    let hits: Vec<AtomicUsize> = (0..5000).map(|_| AtomicUsize::new(0)).collect();
+    pool.scope(|c| {
+        c.for_each_index(0..hits.len(), |i| {
+            hits[i].fetch_add(1, Relaxed);
+        })
+    });
+    assert!(hits.iter().all(|h| h.load(SeqCst) == 1));
+}

@@ -289,6 +289,8 @@ rio = [
 # deques whose thieves are pool callbacks. Standalone.
 fj = [
     "windows/Win32_Foundation",
+    # `PROCESSOR_NUMBER`, for the NUMA node of the current processor.
+    "windows/Win32_System_Kernel",
     "windows/Win32_System_Threading",
 ]
 
