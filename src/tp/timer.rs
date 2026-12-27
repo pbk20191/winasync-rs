@@ -5,9 +5,10 @@ use super::{check, Runtime, RuntimeInner};
 use core::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Threading::{
     CloseThreadpoolTimer, CreateThreadpoolTimer, SetThreadpoolTimer,
@@ -35,6 +36,23 @@ struct TimerState {
 struct TimerShared {
     header: CtxHeader,
     state: Mutex<TimerState>,
+    /// When the pool was first asked to fire, and how long after that the
+    /// first tick is due; for an interval, tick `n` is due at
+    /// `base + n * period`.
+    ///
+    /// The pool is only ever given one-shots, and the callback decides
+    /// from this clock what a firing means. Measured (Windows 11 26340,
+    /// 15.6 ms clock interrupt): a `TP_TIMER` fires on a clock interrupt
+    /// and counts its relative due time from the last one, so a 10 ms
+    /// one-shot came back after 2.4 ms; and one set with a 20 ms *period*
+    /// fired about every 17 ms. So a firing that is early is armed again
+    /// for the remainder, and an interval counts the periods that have
+    /// really passed: no tick is early, and the schedule does not drift.
+    base: Instant,
+    period: Duration,
+    periodic: bool,
+    /// Set by `RawTimer::drop` so the callback stops arming.
+    closing: AtomicBool,
 }
 
 unsafe fn release_timer(ctx: *mut c_void) {
@@ -44,16 +62,33 @@ unsafe fn release_timer(ctx: *mut c_void) {
 unsafe extern "system" fn timer_callback(
     _: PTP_CALLBACK_INSTANCE,
     ctx: *mut c_void,
-    _: PTP_TIMER,
+    timer: PTP_TIMER,
 ) {
     let shared = unsafe { &*(ctx as *const TimerShared) };
+    let elapsed = shared.base.elapsed();
+    // Periods that have fully passed: the ticks that are due by now.
+    let due = (elapsed.as_nanos() / shared.period.as_nanos()).min(if shared.periodic { u64::MAX as u128 } else { 1 }) as u64;
     // Tick bump and waker handoff under one lock: a poll either sees the new
     // tick or leaves a waker that we wake here.
     let waker = {
         let mut state = shared.state.lock().unwrap();
-        state.ticks += 1;
-        state.waker.take()
+        if due > state.ticks {
+            state.ticks = due;
+            state.waker.take()
+        } else {
+            // Early: nothing to report yet.
+            None
+        }
     };
+    if (shared.periodic || due == 0) && !shared.closing.load(Ordering::Acquire) {
+        // The next tick, from the base and not from now: lateness here
+        // shortens the wait instead of pushing every later tick back.
+        let next = u32::try_from(due + 1).ok().and_then(|n| shared.period.checked_mul(n));
+        if let Some(next) = next {
+            let wait = next.saturating_sub(shared.base.elapsed());
+            unsafe { SetThreadpoolTimer(timer, Some(&relative_due(wait)), 0, None) };
+        }
+    }
     if let Some(w) = waker {
         // An arbitrary combinator waker must not unwind across the FFI boundary.
         let _ = catch_unwind(AssertUnwindSafe(move || w.wake()));
@@ -73,13 +108,21 @@ unsafe impl Send for RawTimer {}
 unsafe impl Sync for RawTimer {}
 
 impl RawTimer {
-    fn new(rt: &Runtime, due: Duration, period_ms: u32) -> Self {
+    /// A one-shot due after `due`; with `periodic`, an interval of that
+    /// period, whose first tick is one period from now.
+    fn new(rt: &Runtime, due: Duration, periodic: bool) -> Self {
+        // The callback divides by it.
+        let due = due.max(Duration::from_nanos(100));
         let shared = Arc::new(TimerShared {
             header: unsafe { CtxHeader::new(release_timer) },
             state: Mutex::new(TimerState {
                 ticks: 0,
                 waker: None,
             }),
+            base: Instant::now(),
+            period: due,
+            periodic,
+            closing: AtomicBool::new(false),
         });
         let ctx = Arc::into_raw(shared.clone());
         let timer = unsafe {
@@ -89,7 +132,7 @@ impl RawTimer {
                 Some(rt.inner.pool.default_env()),
             ))
         };
-        unsafe { SetThreadpoolTimer(timer, Some(&relative_due(due)), period_ms, None) };
+        unsafe { SetThreadpoolTimer(timer, Some(&relative_due(due)), 0, None) };
         Self {
             timer,
             shared,
@@ -117,6 +160,11 @@ impl Drop for RawTimer {
             // for a possibly running one (it is tiny), then close. The context
             // Arc is released by the finalization callback. This never runs
             // inside this timer's own callback, so it cannot self-deadlock.
+            self.shared.closing.store(true, Ordering::Release);
+            SetThreadpoolTimer(self.timer, None, 0, None);
+            WaitForThreadpoolTimerCallbacks(self.timer, true);
+            // A callback that was already past the flag may have armed the
+            // timer again on its way out; none can after it.
             SetThreadpoolTimer(self.timer, None, 0, None);
             WaitForThreadpoolTimerCallbacks(self.timer, true);
             CloseThreadpoolTimer(self.timer);
@@ -138,10 +186,11 @@ impl Future for Sleep {
     }
 }
 
-/// Suspends the current task for at least `dur`.
+/// Suspends the current task for at least `dur`, by this process's
+/// monotonic clock: a pool timer that fires early is armed again.
 pub fn sleep(rt: &Runtime, dur: Duration) -> Sleep {
     Sleep {
-        raw: RawTimer::new(rt, dur, 0),
+        raw: RawTimer::new(rt, dur, false),
         consumed: 0,
     }
 }
@@ -190,10 +239,12 @@ pub struct Interval {
 }
 
 /// Creates an interval whose first tick fires after one full `period`.
+///
+/// Tick `n` is due `n` periods after this call, whenever the earlier ones
+/// were delivered: the schedule does not drift, and no tick is early.
 pub fn interval(rt: &Runtime, period: Duration) -> Interval {
-    let period_ms = u32::try_from(period.as_millis().max(1)).expect("interval period too large");
     Interval {
-        raw: RawTimer::new(rt, period, period_ms),
+        raw: RawTimer::new(rt, period, true),
         consumed: 0,
     }
 }
@@ -228,7 +279,7 @@ mod tests {
         let start = Instant::now();
         block_on(sleep(&rt, Duration::from_millis(50)));
         let elapsed = start.elapsed();
-        assert!(elapsed >= Duration::from_millis(40), "{elapsed:?}");
+        assert!(elapsed >= Duration::from_millis(50), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     }
 
@@ -274,6 +325,35 @@ mod tests {
             }
         });
         let elapsed = start.elapsed();
-        assert!(elapsed >= Duration::from_millis(50), "{elapsed:?}");
+        // Tick n is never before n periods: the third is at 60 ms or later.
+        assert!(elapsed >= Duration::from_millis(60), "{elapsed:?}");
+    }
+
+    /// The schedule is anchored: ten 10 ms ticks end near 100 ms, not at
+    /// ten times whatever the clock rounds a period to.
+    #[test]
+    fn interval_does_not_drift() {
+        let rt = Runtime::new();
+        let start = Instant::now();
+        block_on(async {
+            let mut iv = interval(&rt, Duration::from_millis(10));
+            for n in 1..=10u32 {
+                iv.tick().await;
+                let elapsed = start.elapsed();
+                assert!(elapsed >= Duration::from_millis(10) * n, "tick {n} at {elapsed:?}");
+            }
+        });
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(100 + 40), "{elapsed:?}");
+    }
+
+    #[test]
+    fn interval_dropped_mid_schedule() {
+        let rt = Runtime::new();
+        for _ in 0..200 {
+            let mut iv = interval(&rt, Duration::from_millis(1));
+            block_on(iv.tick());
+            drop(iv);
+        }
     }
 }

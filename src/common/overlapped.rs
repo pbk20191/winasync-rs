@@ -506,7 +506,8 @@ struct OpHeader {
     shared: Mutex<Shared>,
     /// Runs the block's completion callback: typed, like `release`, so the
     /// callback is stored inline in the block rather than boxed.
-    complete: unsafe fn(*mut c_void, Completion),
+    /// Returns the waker a poll left, for [`finish`] to wake last.
+    complete: unsafe fn(*mut c_void, Completion) -> Option<Waker>,
     /// Typed deallocation of the whole `Op<P, F>` block (header offset is
     /// P-independent thanks to `repr(C)` with OVERLAPPED first).
     release: unsafe fn(*mut c_void),
@@ -615,36 +616,42 @@ unsafe fn complete(overlapped: *mut c_void, ioresult: u32, bytes: usize) {
 }
 
 /// Finishes the op at `op` with `c`: its callback, then the kernel's
-/// reference.
+/// reference, then the wake.
+///
+/// The reference goes before the wake so that whoever the wake resumes
+/// finds this side gone: the block holds an `Arc` of its registration,
+/// and a caller that awaits an op and then asks for the registration back
+/// ([`IoReg::detach`]) must not find the completion path still holding it.
+/// [`OpHandle`]'s drop covers the caller that saw the outcome without
+/// being woken.
 ///
 /// # Safety
 /// `op` is an op block that has not been finished before.
 unsafe fn finish(op: *mut c_void, c: Completion) {
     let header = unsafe { &(*(op as *mut Op<(), ()>)).header };
-    unsafe {
-        (header.complete)(op, c);
+    let waker = unsafe {
+        let waker = (header.complete)(op, c);
         release_ref(op);
+        waker
+    };
+    if let Some(w) = waker {
+        w.wake();
     }
 }
 
 /// The typed half of [`finish`]: runs the callback, then records the
-/// outcome and wakes whoever polls for it.
-unsafe fn complete_op<P, F: FnOnce(Completion)>(op: *mut c_void, c: Completion) {
+/// outcome and hands back the waker of whoever polls for it.
+unsafe fn complete_op<P, F: FnOnce(Completion)>(op: *mut c_void, c: Completion) -> Option<Waker> {
     let op = unsafe { &*(op as *mut Op<P, F>) };
     // Exactly one completion path runs per op, so the callback is this
     // one's to take.
     if let Some(cb) = unsafe { (*op.on_complete.get()).take() } {
         let _ = catch_unwind(AssertUnwindSafe(move || cb(c)));
     }
-    let waker = {
-        let mut s = op.header.shared.lock().unwrap();
-        s.fired = true;
-        s.result = Some(c);
-        s.waker.take()
-    };
-    if let Some(w) = waker {
-        w.wake();
-    }
+    let mut s = op.header.shared.lock().unwrap();
+    s.fired = true;
+    s.result = Some(c);
+    s.waker.take()
 }
 
 /// The completion key every handle of [`Binding::Port`] is
@@ -738,6 +745,25 @@ impl<P> OpHandle<P> {
 
 impl<P> Drop for OpHandle<P> {
     fn drop(&mut self) {
+        let header = unsafe { &(*self.op).header };
+        // Once the outcome is published the completion path is a few
+        // instructions from dropping its reference (`finish`). Let it go
+        // first, so that this drop is the one that frees the block and,
+        // with it, the block's `Arc` of the registration: after an op's
+        // handle is gone, nothing of that op still holds the registration.
+        // (Not yet published: the completion path will be last, whenever
+        // it runs.)
+        if header.shared.lock().unwrap().fired {
+            let mut spins = 0u32;
+            while header.refs.load(Ordering::Acquire) > 1 {
+                spins += 1;
+                if spins < 64 {
+                    core::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
         unsafe { release_ref(self.op as *mut c_void) }
     }
 }
