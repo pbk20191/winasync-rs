@@ -15,7 +15,6 @@ use winasync_implement::implement;
 use windows_future::IAsyncAction;
 
 use super::bindings;
-use super::reftrack;
 use super::bindings::Pbk20191::WinAsync::Comio::{
     ConnectionReceivedArgs as ConnectionReceivedArgsClass, IConnectionListener,
     IConnectionReceivedArgs,

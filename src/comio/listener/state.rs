@@ -31,7 +31,7 @@ use super::*;
 ///   two atomics uses `SeqCst` so a start request can never be lost.
 pub(super) struct ListenerState {
     pub(super) closed: AtomicBool,
-    pub(super) event: crate::comio::reftrack::TrackedEvent<ConnectionHandler>,
+    pub(super) event: windows_core::Event<ConnectionHandler>,
     pub(super) endpoint: Mutex<Option<HSTRING>>,
     /// Set once by `BindAsync`, read (cloned) by every `try_arm` call.
     pub(super) source: Mutex<Option<Arc<AcceptSource>>>,
@@ -63,7 +63,7 @@ impl ListenerState {
     pub(super) fn new() -> Self {
         Self {
             closed: AtomicBool::new(false),
-            event: crate::comio::reftrack::TrackedEvent::new(),
+            event: windows_core::Event::new(),
             endpoint: Mutex::new(None),
             source: Mutex::new(None),
             current_op: Mutex::new(None),
@@ -151,7 +151,6 @@ impl ListenerCore {
             op.cancel();
         }
         self.state.event.clear();
-        self.state.event.set_pegged(false);
         self.state.handlers.lock().unwrap().clear();
         // Let go of the endpoint: a pipe source holds a listening instance in
         // reserve, and the name stays ours until that is closed.
@@ -260,10 +259,6 @@ impl ListenerCore {
             op.cancel();
         }
         *self.state.source.lock().unwrap() = Some(source);
-        // Bound, the listener can raise its event with no managed code
-        // holding it: its handlers are roots from here until `Close`,
-        // which lets go of them altogether.
-        self.state.event.set_pegged(true);
         *self.state.endpoint.lock().unwrap() = Some(label);
 
         // Start accepting only if a consumer is already registered; otherwise

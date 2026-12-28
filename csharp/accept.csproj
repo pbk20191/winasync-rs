@@ -13,11 +13,6 @@
     <CsWinRTIncludes>Pbk20191</CsWinRTIncludes>
   </PropertyGroup>
 
-  <!-- `reftrack/` is a project of its own, with its own entry point. -->
-  <ItemGroup>
-    <Compile Remove="reftrack/**" />
-  </ItemGroup>
-
   <ItemGroup>
     <PackageReference Include="Microsoft.Windows.CsWinRT" Version="2.*" />
   </ItemGroup>

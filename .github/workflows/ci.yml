@@ -131,10 +131,7 @@ jobs:
             csharp)
               cargo build -p winasync-dll
               cargo test --features comio --test activation
-              dotnet run --project csharp/accept.csproj | tee consumer.log
-              # What the collector sees through an event; exits nonzero on
-              # its own verdict.
-              dotnet run --project csharp/reftrack/reftrack.csproj | tee -a consumer.log ;;
+              dotnet run --project csharp/accept.csproj | tee consumer.log ;;
           esac
       - name: round trip reached
         shell: bash

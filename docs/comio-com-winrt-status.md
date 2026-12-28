@@ -1935,7 +1935,7 @@ cargo clippy --all-targets --all-features
 
 결과: op의 핸들이 사라진 뒤에는 그 op가 등록을 쥐고 있지 않다. `on_complete` 콜백 안에서 다른 태스크를 깨우는 경로(comio)는 콜백이 참조 해제보다 먼저 도는 구조 그대로다. 고친 뒤 verify 4회 연속 통과.
 
-## GC가 이벤트 너머를 보게 하기: `IReferenceTracker` 프로토타입 (2026-12-28)
+## GC가 이벤트 너머를 보게 하기: `IReferenceTracker` 프로토타입, 채택하지 않음 (2026-12-28)
 
 ### 문제
 
@@ -1961,7 +1961,7 @@ winmd에 넣을 것도 없다.
 | `Peg` / `Unpeg` | 리스너가 호출 | 네이티브가 관리 코드 도움 없이 이벤트를 올릴 수 있는 동안은 핸들러를 다시 루트로 만든다 |
 | `IReferenceTrackerManager` | 상태 없는 객체 | XAML은 GC 시작 때 자기 트리를 걸어 페깅하지만, 여기서는 페깅을 바뀔 때마다 갱신하므로 할 일이 없다 |
 
-`comio::reftrack::TrackedEvent`가 `windows_core::Event` 자리에 들어갔다.
+프로토타입에서는 `comio::reftrack::TrackedEvent`가 `windows_core::Event` 자리에 들어갔다.
 핸들러가 `IReferenceTrackerTarget`을 내놓으면 트래커 참조로, 아니면(C++,
 Python, Rust) 예전 그대로 쥔다. 호출할 때는 그 순간에만 QI로 COM 참조를
 얻고, 객체가 이미 수거됐으면 건너뛴다.
@@ -1983,19 +1983,34 @@ Python, Rust) 예전 그대로 쥔다. 호출할 때는 그 순간에만 QI로 C
 깨뜨리므로, 수정 후의 통과는 CsWinRT 쪽의 다른 참조 덕이 아니라 이 두
 메커니즘이 실제로 일한 결과다.
 
-### 한계와 미결
+### 채택하지 않음 (같은 날 되돌림)
 
-- 대상은 리스너의 `ConnectionReceived` 하나다. 비동기 연산의 `Completed`는
-  완료 때 놓으므로 순환이 저절로 끊겨 넣지 않았다.
-- 매니저가 모듈을 고정하고 런타임은 매니저를 놓지 않는다: .NET GC가 comio
-  객체를 한 번이라도 만난 프로세스는 DLL을 끝까지 쥔다.
-- 포크한 `#[implement]`의 `GetIids`가 `IReferenceTracker`의 IID도 내놓는다
-  (WinRT 인터페이스가 아니므로 빼는 것이 맞다). `static-exports`에서는
-  헤더에 없는 `..._IReferenceTracker_vtable` 심볼이 하나씩 더 나간다.
-- GC 도중 네이티브 스레드가 이벤트를 올리는 경합은 `QueryInterface`의 실패
-  (객체가 이미 수거됨 → 건너뜀)로만 막는다. 스트레스 테스트는 없다.
-- Rust 쪽 단위 테스트가 없다. 검증은 C# 하네스뿐이다.
-- NativeAOT, .NET Framework(내장 WinRT interop)는 확인하지 않았다.
+프로토타입은 e372d8d에 있고, 그 뒤 커밋에서 코드를 되돌렸다. 이유:
+
+- **매니저 없이는 안 된다.** `GetReferenceTrackerManager`가 실패를 돌려주면
+  CsWinRT가 리스너 RCW를 만드는 것 자체가 예외로 실패한다(측정). 즉
+  `IReferenceTracker`에 응답하는 객체는 `IReferenceTrackerManager`도 내놓아야
+  하고, XAML 없는 프로세스에는 그것을 내놓는 쪽이 따로 없다.
+- **매니저는 XAML의 자리다.** 런타임은 처음 만난 트래커 객체의 매니저 하나만
+  쓴다(런타임 소스에 대한 기억, 미확인). comio 리스너가 XAML 객체보다 먼저
+  만들어지면 XAML이 GC 시작 알림을 받지 못한다. 컴포넌트 하나가 프로세스
+  전역 역할을 가져가는 것은 맞지 않다.
+- **언로드가 막힌다.** 런타임은 매니저를 놓지 않고 매니저는 모듈을 고정해야
+  하므로, .NET GC가 comio 객체를 만난 프로세스는 DLL을 끝까지 쥔다.
+- **구제 범위가 좁다.** 바인드된 리스너는 어차피 살아 있어야 하고(페깅),
+  `Close`한 리스너는 핸들러를 모두 놓아 추적 없이도 수거된다. 남는 것은
+  바인드도 `Close`도 하지 않고 버린 리스너뿐이고, 바인드 전에는 커널 자원이
+  없다.
+
+검토한 다른 길:
+
+- 네이티브가 핸들러를 약하게 쥐기(`IWeakReferenceSource`): 이벤트만 쥐고 있는
+  람다가 다음 GC에 사라진다. "보고 끔" 대조와 같은 실패.
+- 관리 쪽 약한 핸들러 헬퍼: 언어마다 따로 만들어야 하고 혼합 환경에서 동작이
+  엇갈린다.
+
+결론: 언어 중립인 수단은 ABI에 있는 것뿐이다. 핸들러가 리스너를 캡처했으면
+`Close`(또는 핸들러 해제)가 순환을 끊는다.
 
 ## comio 콜백 경로: 완료 콜백 안에서는 op가 아직 등록을 쥐고 있다 (2026-12-28)
 
