@@ -171,10 +171,12 @@ unsafe fn can_unload_now(module: HMODULE) -> HRESULT {
 /// nested build is needed and safe.
 fn build_dll() -> std::path::PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
+    // See `tests/activation.rs`'s `profile_dir`.
     let dir = exe
-        .parent()
-        .and_then(|deps| deps.parent())
-        .expect("target dir")
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|n| n == "deps" || n == "build"))
+        .and_then(|dir| dir.parent())
+        .expect("profile dir")
         .to_path_buf();
     let mut cmd = std::process::Command::new(env!("CARGO"));
     cmd.args(["build", "-p", "winasync-dll"])

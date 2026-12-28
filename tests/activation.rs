@@ -49,17 +49,20 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_core::{HRESULT, HSTRING, IUnknown, Interface, PCSTR};
 
-/// Where the cdylib lands.
+/// Where the cdylib lands: the profile directory, `target/<profile>`.
 ///
-/// `current_exe()` is `target/<profile>/deps/activation-<hash>.exe`, and the
-/// DLL sits one level up. Deriving it from the running binary rather than
-/// from `CARGO_MANIFEST_DIR` keeps this right under `--release` and under a
-/// redirected `CARGO_TARGET_DIR`.
+/// Found from the running binary rather than from `CARGO_MANIFEST_DIR`,
+/// which keeps it right under `--release` and under a redirected
+/// `CARGO_TARGET_DIR`. Cargo has put test binaries in
+/// `<profile>/deps/` and, from 1.101, under `<profile>/build/<pkg>/<hash>/`;
+/// the profile directory is the parent of whichever of the two is on the
+/// path.
 fn profile_dir() -> std::path::PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
-    exe.parent()
-        .and_then(|deps| deps.parent())
-        .expect("target dir")
+    exe.ancestors()
+        .find(|dir| dir.file_name().is_some_and(|n| n == "deps" || n == "build"))
+        .and_then(|dir| dir.parent())
+        .expect("profile dir")
         .to_path_buf()
 }
 

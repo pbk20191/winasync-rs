@@ -428,7 +428,7 @@ fn accept_authenticated(server: &HttpServer, schemes: AuthSchemes) -> Option<Htt
     let mut cx = std::task::Context::from_waker(waker);
     let started = std::time::Instant::now();
     loop {
-        let mut accept = Box::pin(server.accept());
+        let mut accept = std::pin::pin!(server.accept());
         let req = loop {
             if let std::task::Poll::Ready(r) = accept.as_mut().poll(&mut cx) {
                 break r.unwrap();
@@ -521,7 +521,7 @@ fn negotiate_delivers_the_callers_token() {
 
 /// Polls `accept` for up to `wait`; `None` if no request came.
 fn accept_within(server: &HttpServer, wait: Duration) -> Option<HttpRequest> {
-    let mut accept = Box::pin(server.accept());
+    let mut accept = std::pin::pin!(server.accept());
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
     let started = std::time::Instant::now();
