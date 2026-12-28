@@ -69,6 +69,32 @@ macro_rules! listener_impls {
             }
         }
 
+        // What a garbage collector asks: which managed objects this
+        // listener holds. Only the event's handlers; see `comio::reftrack`.
+        impl crate::comio::reftrack::IReferenceTracker_Impl for $impl_name {
+            unsafe fn ConnectFromTrackerSource(&self) -> HRESULT {
+                HRESULT(0)
+            }
+            unsafe fn DisconnectFromTrackerSource(&self) -> HRESULT {
+                HRESULT(0)
+            }
+            unsafe fn FindTrackerTargets(&self, callback: *mut core::ffi::c_void) -> HRESULT {
+                unsafe { self.core.state.event.report(callback) }
+            }
+            unsafe fn GetReferenceTrackerManager(&self, value: *mut *mut core::ffi::c_void) -> HRESULT {
+                unsafe { crate::comio::reftrack::manager(value) }
+            }
+            unsafe fn AddRefFromTrackerSource(&self) -> HRESULT {
+                HRESULT(0)
+            }
+            unsafe fn ReleaseFromTrackerSource(&self) -> HRESULT {
+                HRESULT(0)
+            }
+            unsafe fn PegFromTrackerSource(&self) -> HRESULT {
+                HRESULT(0)
+            }
+        }
+
         impl IClosable_Impl for $impl_name {
             fn Close(&self) -> Result<()> {
                 self.core.close()
@@ -89,6 +115,7 @@ macro_rules! listener_impls {
     bindings::Pbk20191::WinAsync::Comio::IListenerSecurity,
     bindings::Pbk20191::WinAsync::Comio::INamedPipeListenerSettings,
     windows::Foundation::IClosable,
+    reftrack::IReferenceTracker,
     Export = Pbk20191_WinAsync_Comio_NamedPipeConnectionListener,
     ExportCfg = "feature = \"static-exports\""
 )]
@@ -107,6 +134,7 @@ pub struct NamedPipeConnectionListener {
     bindings::Pbk20191::WinAsync::Comio::IUnixBind,
     bindings::Pbk20191::WinAsync::Comio::IListenerSecurity,
     windows::Foundation::IClosable,
+    reftrack::IReferenceTracker,
     Export = Pbk20191_WinAsync_Comio_UnixConnectionListener,
     ExportCfg = "feature = \"static-exports\""
 )]
@@ -123,6 +151,7 @@ pub struct UnixConnectionListener {
     bindings::Pbk20191::WinAsync::Comio::ITransport,
     bindings::Pbk20191::WinAsync::Comio::IHyperVBind,
     windows::Foundation::IClosable,
+    reftrack::IReferenceTracker,
     Export = Pbk20191_WinAsync_Comio_HyperVConnectionListener,
     ExportCfg = "feature = \"static-exports\""
 )]

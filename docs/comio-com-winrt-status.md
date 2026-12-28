@@ -1934,3 +1934,86 @@ cargo clippy --all-targets --all-features
 - `OpHandle`의 drop이, 결과가 이미 게시됐으면 완료 경로가 참조를 놓을 때까지(명령 몇 개 거리) 기다린 뒤 자기가 마지막으로 블록을 해제한다. 깨움 없이 결과를 본 poll도 이것으로 덮인다.
 
 결과: op의 핸들이 사라진 뒤에는 그 op가 등록을 쥐고 있지 않다. `on_complete` 콜백 안에서 다른 태스크를 깨우는 경로(comio)는 콜백이 참조 해제보다 먼저 도는 구조 그대로다. 고친 뒤 verify 4회 연속 통과.
+
+## GC가 이벤트 너머를 보게 하기: `IReferenceTracker` 프로토타입 (2026-12-28)
+
+### 문제
+
+C#에서 `listener.ConnectionReceived += (s, e) => listener...` 처럼 핸들러가
+자기 리스너를 캡처하면 네이티브를 가로지르는 순환이 생긴다:
+리스너 RCW → 네이티브 리스너 → 핸들러 CCW → 클로저 → 리스너 RCW.
+네이티브가 핸들러를 COM 참조로 쥐고 있고 COM 참조는 GC 루트라서, 이 쌍은
+영영 수거되지 않는다. `csharp/reftrack`로 재 보면 수정 전 빌드에서
+`idle cycle collected: False`.
+
+### 메커니즘
+
+XAML이 같은 문제를 풀려고 만든 인터페이스
+(`windows.ui.xaml.hosting.referencetracker.h`)를 .NET `ComWrappers`가
+XAML 전용이 아니라 **QI에 응답하는 아무 객체에나** 쓴다. CsWinRT는 모든
+RCW를 `TrackerObject`, 모든 CCW를 `TrackerSupport`로 만든다. 등록할 것도,
+winmd에 넣을 것도 없다.
+
+| 역할 | 누가 구현 | 하는 일 |
+|---|---|---|
+| `IReferenceTracker` | 리스너 3종 | GC 중 `FindTrackerTargets`로 "내가 쥔 관리 객체"를 보고한다. 런타임은 그것을 루트가 아니라 *리스너 RCW에서 닿는 객체*로 취급한다 |
+| `IReferenceTrackerTarget` | .NET의 CCW | 네이티브가 COM 참조 대신 *트래커 참조*로 쥔다. 래퍼 메모리는 남지만 객체를 루트로 만들지 않는다 |
+| `Peg` / `Unpeg` | 리스너가 호출 | 네이티브가 관리 코드 도움 없이 이벤트를 올릴 수 있는 동안은 핸들러를 다시 루트로 만든다 |
+| `IReferenceTrackerManager` | 상태 없는 객체 | XAML은 GC 시작 때 자기 트리를 걸어 페깅하지만, 여기서는 페깅을 바뀔 때마다 갱신하므로 할 일이 없다 |
+
+`comio::reftrack::TrackedEvent`가 `windows_core::Event` 자리에 들어갔다.
+핸들러가 `IReferenceTrackerTarget`을 내놓으면 트래커 참조로, 아니면(C++,
+Python, Rust) 예전 그대로 쥔다. 호출할 때는 그 순간에만 QI로 COM 참조를
+얻고, 객체가 이미 수거됐으면 건너뛴다.
+
+페깅 규칙: **바인드된 리스너는 페깅한다.** accept 체인이 네이티브에서 스스로
+돌기 때문에, 관리 쪽이 리스너를 놓아도 이벤트는 올라온다(지금까지의 동작
+그대로). 바인드 전이거나 `Close` 뒤(핸들러를 모두 놓는다)에는 페깅하지 않는다.
+
+### 측정 (`csharp/reftrack`, .NET 10, CsWinRT 2.x)
+
+| 검사 | 수정 전 | 수정 후 | 보고 끔 | 페깅 끔 |
+|---|---|---|---|---|
+| 유휴 리스너 + 자기를 캡처한 핸들러가 수거됨 | False | True | True | - |
+| 관리 쪽이 리스너만 쥠: 핸들러가 GC를 넘기고 호출됨 | True | True | **False** | True |
+| 바인드된 순환을 관리 쪽이 놓음: 살아 있음 | True | True | True | **False** |
+
+"보고 끔"은 `FindTrackerTargets`가 아무것도 보고하지 않게 한 대조 실험이고,
+"페깅 끔"은 바인드 시 페깅을 뺀 대조 실험이다. 두 대조가 각각 정확히 한 줄씩
+깨뜨리므로, 수정 후의 통과는 CsWinRT 쪽의 다른 참조 덕이 아니라 이 두
+메커니즘이 실제로 일한 결과다.
+
+### 한계와 미결
+
+- 대상은 리스너의 `ConnectionReceived` 하나다. 비동기 연산의 `Completed`는
+  완료 때 놓으므로 순환이 저절로 끊겨 넣지 않았다.
+- 매니저가 모듈을 고정하고 런타임은 매니저를 놓지 않는다: .NET GC가 comio
+  객체를 한 번이라도 만난 프로세스는 DLL을 끝까지 쥔다.
+- 포크한 `#[implement]`의 `GetIids`가 `IReferenceTracker`의 IID도 내놓는다
+  (WinRT 인터페이스가 아니므로 빼는 것이 맞다). `static-exports`에서는
+  헤더에 없는 `..._IReferenceTracker_vtable` 심볼이 하나씩 더 나간다.
+- GC 도중 네이티브 스레드가 이벤트를 올리는 경합은 `QueryInterface`의 실패
+  (객체가 이미 수거됨 → 건너뜀)로만 막는다. 스트레스 테스트는 없다.
+- Rust 쪽 단위 테스트가 없다. 검증은 C# 하네스뿐이다.
+- NativeAOT, .NET Framework(내장 WinRT interop)는 확인하지 않았다.
+
+## comio 콜백 경로: 완료 콜백 안에서는 op가 아직 등록을 쥐고 있다 (2026-12-28)
+
+`common::overlapped`의 완료 순서는 콜백 → 결과 게시 → 참조 해제 → 깨움이다.
+`tp`는 깨움이 해제 뒤라서 틈이 닫혔지만, comio는 콜백 **안에서**
+`Completed` 핸들러를 부르므로 그 핸들러가 도는 동안 op 블록이 `Arc<IoReg>`를
+쥐고 있다. 임시 프로브로 확인: 콜백 안에서 마지막 사용자 참조를 놓은 뒤에도
+핸들이 열려 있었다.
+
+comio에서 이것이 드러나는 곳:
+
+- `LIVE_OPS`: 핸들러가 본 시점에는 아직 줄지 않았다. 테스트들이 폴링하는
+  이유이고, 언로드 판정에는 안전한 쪽(아직 못 내림)으로만 작용한다.
+- 핸들 닫힘: `Completed` 핸들러 안에서 스트림의 마지막 참조를 놓아도 핸들은
+  핸들러가 반환한 뒤에 닫힌다. 핸들러 안에서 바로 같은 파이프 이름을 다시
+  만들거나 소켓 파일을 지우면 실패할 수 있다.
+
+comio에는 `detach`가 없고 `Close`는 핸들을 닫지 않으므로(마지막 참조가 닫는다)
+지금 API로는 이 틈에 걸리는 결과가 없다. 고치려면 콜백이 "해제 뒤에 할 일"을
+돌려주게 해서(결과 확정 → 참조 해제 → 핸들러 호출) comio의 완료 지점 전부를
+둘로 쪼개야 한다. comio에 등록을 되돌려받는 API가 생길 때 할 일로 남긴다.
